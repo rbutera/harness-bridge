@@ -415,7 +415,8 @@ describe("a dying app-server never disturbs its replacement", () => {
     expect(methods(first)).toEqual(["initialize", "thread/start"]);
     first.exit();
     const other = client.runTurn({ prompt: "two" });
-    await vi.advanceTimersByTimeAsync(5_000);
+    // Noticed at the next look, not at the end of the wait.
+    await vi.advanceTimersByTimeAsync(50);
     // The thread exists, so the caller still gets its id to resume it.
     expect(await lost).toMatchObject({ threadId: "T1" });
     expect(String(await lost)).toMatch(/app-server is not running/);

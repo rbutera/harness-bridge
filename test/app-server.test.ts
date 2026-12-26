@@ -362,7 +362,9 @@ describe("AppServerClient config override", () => {
       const fake = createFakeChild("complete");
       spawnMock.mockReturnValue(fake.child);
       const turn = new AppServerClient().runTurn({ prompt: "hi" });
-      await vi.advanceTimersByTimeAsync(300);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fake.sentMethods).not.toContain("turn/start");
+      await vi.advanceTimersByTimeAsync(100);
       expect(fake.sentMethods).toContain("turn/start");
       await turn;
       expect(warn).not.toHaveBeenCalled();

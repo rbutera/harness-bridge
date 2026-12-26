@@ -177,7 +177,7 @@ Codex starts every MCP server in your `~/.codex/config.toml` for every call. To 
 
 The bridge reads only the server names from `config.toml` and never changes the file. Servers written as inline tables, or in a project's own `.codex/config.toml`, are not recognized and stay on. If Codex rejects the short list, the call runs with everything and the bridge logs one line. The `exec` backend always starts everything.
 
-Codex offers a turn only the tools of MCP servers that are ready when it starts. So every call, `codex_implement` included, waits until the servers it starts are ready or have failed: about 1 second for the short list and 2 to 3 seconds for 18 servers on a laptop, never more than 5. The turn then starts without any server that is late or failed, and the bridge logs their names in one line.
+Codex offers a turn only the tools of MCP servers that are ready when it starts. So with the default app-server backend every call, `codex_implement` included, waits until the servers it starts are ready or have failed: about 1 second for the short list and 2 to 3 seconds for 18 servers on a laptop, never more than 5. The turn then starts without any server that is late or failed, and the bridge logs their names in one line. Codex adds the servers of some plugins about a second late; if everything else is ready by then, the turn does not wait for those.
 
 ### Choosing the exec backend
 

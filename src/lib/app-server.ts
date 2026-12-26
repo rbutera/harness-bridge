@@ -144,7 +144,9 @@ const DISPOSE_TIMEOUT_MS = 10_000;
  * some at random. Measured on codex 0.178.0: a short list is ready in about 1.2s, and
  * 18 servers in 1.8 to 2.8s, so the limit leaves room for a busy machine. Servers
  * report "starting" as the thread opens; none having done so within the first moment
- * means there is nothing to wait for.
+ * means there is nothing to wait for. Codex adds some plugin servers about a second
+ * later: they are waited for if another server is still starting by then, as it was in
+ * every full-set run measured, but they do not hold up a thread that is ready before.
  */
 const SERVERS_READY_TIMEOUT_MS = 5_000;
 const SERVERS_ANNOUNCED_MS = 250;
@@ -561,7 +563,8 @@ export class AppServerClient {
     child: ChildProcessWithoutNullStreams | null,
     seen: McpServerStatusUpdatedNotification[],
   ): Promise<void> {
-    const start = Date.now();
+    // Not `Date.now()`, which jumps when the system clock is set.
+    const start = performance.now();
     const status = new Map<string, string>();
     for (;;) {
       // Nothing more will come from a server that is gone; the turn then fails.
@@ -569,7 +572,7 @@ export class AppServerClient {
       for (const server of seen) {
         if (server.threadId === threadId) status.set(server.name, server.status);
       }
-      const waited = Date.now() - start;
+      const waited = performance.now() - start;
       if (waited >= SERVERS_READY_TIMEOUT_MS) break;
       const announced = status.size > 0 || waited >= SERVERS_ANNOUNCED_MS;
       if (announced && ![...status.values()].includes("starting")) break;
