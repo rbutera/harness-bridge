@@ -570,6 +570,7 @@ export class AppServerClient {
     // Before `start`, so nothing comes between a finished handshake and its use.
     const override = await options.config;
     await this.start();
+    const child = this.#child;
     const servers = this.#watchServers();
     let threadId = "";
     let applied: ThreadConfig | undefined;
@@ -579,6 +580,8 @@ export class AppServerClient {
       threadId = opened.started.thread?.id ?? "";
       if (!threadId) throw new ProtocolError("start response carried no thread id");
       if (applied?.["mcp_servers"]) await this.#serversSettled(threadId, servers.seen);
+      // The thread lives in the server that opened it, not in a replacement.
+      if (this.#child !== child) throw new ServerCrashedError(null);
       return await this.#runTurnOnThread(threadId, options);
     } finally {
       servers.stop();

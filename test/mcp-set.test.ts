@@ -41,6 +41,11 @@ other = '''
 """ [not a delimiter here]
 [mcp_servers.in_literal_string]
 '''
+# a comment with """ in it
+quoted = "''' # not a comment" # but this is: """
+escaped = """ \\""" [still inside]
+[mcp_servers.after_escaped_quotes]
+""" # closed
 [mcp_servers.last]
 [plugins."a@b"]
 `);

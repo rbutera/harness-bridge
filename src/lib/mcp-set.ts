@@ -21,6 +21,28 @@ export const DEFAULT_MCP_SERVERS = ["serena", "context7", "github", "exa"];
 /** Matches `[mcp_servers.name]` and its sub-tables, with a bare or quoted name. */
 const SERVER_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))/;
 
+type MultilineDelimiter = '"""' | "'''";
+
+/** Which multi-line string, if any, is still open at the end of a line of TOML. */
+function multilineStringAfter(
+  line: string,
+  open: MultilineDelimiter | undefined,
+): MultilineDelimiter | undefined {
+  // Outside such a string, comments and ordinary strings are skipped whole, as they
+  // may contain the delimiters. Inside a basic one, a backslash escapes a quote.
+  const outside = /"""|'''|"(?:[^"\\]|\\.)*"|'[^']*'|#.*/g;
+  let position = 0;
+  for (;;) {
+    const token = open === '"""' ? /\\.|"""/g : open ? /'''/g : outside;
+    token.lastIndex = position;
+    const match = token.exec(line);
+    if (!match) return open;
+    position = token.lastIndex;
+    if (match[0] === open) open = undefined;
+    else if (!open && (match[0] === '"""' || match[0] === "'''")) open = match[0];
+  }
+}
+
 /**
  * The names of the servers in the user's Codex config.
  *
@@ -34,17 +56,12 @@ export async function configuredServerNames(
 ): Promise<string[]> {
   const path = join(env["CODEX_HOME"] || join(homedir(), ".codex"), "config.toml");
   const names = new Set<string>();
-  let openString: string | undefined;
+  let openString: MultilineDelimiter | undefined;
   try {
     for await (const line of createInterface({ input: createReadStream(path) })) {
       // Text inside a multi-line string can look like a header.
-      const wasOpen = openString !== undefined;
-      for (const [delimiter] of line.matchAll(/"""|'''/g)) {
-        if (openString === undefined) openString = delimiter;
-        else if (openString === delimiter) openString = undefined;
-      }
-      if (wasOpen) continue;
-      const match = SERVER_HEADER.exec(line);
+      const match = openString ? null : SERVER_HEADER.exec(line);
+      openString = multilineStringAfter(line, openString);
       const name = match?.[1] ?? match?.[2] ?? match?.[3];
       if (name) names.add(name);
     }

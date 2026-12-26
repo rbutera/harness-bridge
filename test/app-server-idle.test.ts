@@ -396,6 +396,26 @@ describe("a dying app-server never disturbs its replacement", () => {
     expect((await other).threadId).toBe("T1");
   });
 
+  it("fails a turn whose server dies while its MCP servers start", async () => {
+    const first = createFakeServer();
+    const next = createFakeServer();
+    next.hold = "initialize";
+    spawnReturns(first, next);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    const config = { mcp_servers: {} };
+    const lost = client.runTurn({ prompt: "one", config }).catch((error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(methods(first)).toEqual(["initialize", "thread/start"]);
+    first.exit();
+    const other = client.runTurn({ prompt: "two" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await lost).toMatch(/app-server is not running/);
+    expect(methods(next)).toEqual(["initialize"]);
+    next.release();
+    await flush();
+    expect((await other).threadId).toBe("T1");
+  });
+
   it("leaves the replacement alone when a later request on the old one times out", async () => {
     const wedged = createFakeServer({ stubborn: true });
     const next = createFakeServer();
