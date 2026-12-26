@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JsonRpcDecoder, encode, type JsonRpcMessage } from "../src/lib/jsonrpc.js";
 
 // Mock the codex child process so the client can be driven without spawning.
@@ -234,6 +234,128 @@ describe("AppServerClient thread lifecycle", () => {
     const client = new AppServerClient();
     const error = await client.runTurn({ prompt: "hi" }).catch((e: unknown) => e);
     expect((error as { threadId?: string }).threadId).toBe("T1");
+  });
+});
+
+describe("AppServerClient config override", () => {
+  const config = { mcp_servers: { mobile: { enabled: false } } };
+  const rejectOverride: RequestHook = (message, emit) => {
+    const sent = (message.params as { config?: Record<string, unknown> } | undefined)?.config;
+    if (!message.method?.startsWith("thread/") || !sent?.["mcp_servers"]) return false;
+    emit({ id: message.id, error: { code: -32600, message: "failed to load configuration" } });
+    return true;
+  };
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    spawnMock.mockReset();
+    warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => warn.mockRestore());
+
+  it.each([
+    [undefined, "thread/start"],
+    ["T1", "thread/resume"],
+  ])("falls back to the full set when Codex rejects it (thread %s)", async (resume, method) => {
+    const fake = createFakeChild("complete");
+    fake.onRequest = (message, emit) => {
+      if (rejectOverride(message, emit)) return true;
+      // The full set starts the very server the override was to switch off.
+      const params = { threadId: "T1", name: "mobile", status: "ready", error: null };
+      if (message.method === method) emit({ method: "mcpServer/startupStatus/updated", params });
+      return false;
+    };
+    spawnMock.mockReturnValue(fake.child);
+    const client = new AppServerClient();
+    const result = await client.runTurn({ prompt: "hi", resumeThreadId: resume, config });
+
+    expect(result.threadId).toBe("T1");
+    const opened = fake.sent.filter((m) => m.method === method);
+    expect(opened.map((m) => (m.params as { config?: unknown }).config)).toEqual([config, {}]);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the real error when the fallback fails as well", async () => {
+    const fake = createFakeChild("complete");
+    fake.onRequest = (message, emit) => {
+      if (rejectOverride(message, emit)) return true;
+      if (message.method !== "thread/resume") return false;
+      emit({ id: message.id, error: { code: -32600, message: "no such thread" } });
+      return true;
+    };
+    spawnMock.mockReturnValue(fake.child);
+    const turn = new AppServerClient().runTurn({ prompt: "hi", resumeThreadId: "X", config });
+    await expect(turn).rejects.toThrow(/no such thread/);
+    expect(fake.sentMethods.filter((method) => method === "thread/resume")).toHaveLength(2);
+  });
+
+  describe("waiting for the servers left on", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    /** Runs a turn whose thread reports `serena` as starting; returns what was sent. */
+    function startTurn(options: { config?: typeof config }) {
+      const fake = createFakeChild("complete");
+      let report = (_status: string) => {};
+      fake.onRequest = (message, emit) => {
+        if (message.method === "thread/start") {
+          report = (status) => {
+            const params = { threadId: "T1", name: "serena", status, error: null };
+            emit({ method: "mcpServer/startupStatus/updated", params });
+          };
+          report("starting");
+        }
+        return false;
+      };
+      spawnMock.mockReturnValue(fake.child);
+      const turn = new AppServerClient().runTurn({ prompt: "hi", ...options });
+      return { turn, sent: fake.sentMethods, report: (status: string) => report(status) };
+    }
+
+    it.each(["ready", "failed"])("starts the turn once they are %s", async (status) => {
+      const { turn, sent, report } = startTurn({ config });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(sent).toContain("thread/start");
+      expect(sent).not.toContain("turn/start");
+      report(status);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sent).toContain("turn/start");
+      await turn;
+    });
+
+    it("starts the turn anyway after five seconds", async () => {
+      const { turn, sent } = startTurn({ config });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(sent).not.toContain("turn/start");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sent).toContain("turn/start");
+      await turn;
+    });
+
+    it("does not wait without a small set", async () => {
+      const { turn, sent } = startTurn({});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent).toContain("turn/start");
+      await turn;
+    });
+  });
+
+  it.each([
+    ["says so once when Codex starts a switched-off server anyway", "T1", 1],
+    ["ignores the same server starting for another thread", "T2", 0],
+  ])("%s", async (_name, threadId, lines) => {
+    const fake = createFakeChild("complete");
+    fake.onRequest = (message, emit) => {
+      if (message.method === "thread/start") {
+        for (const status of ["starting", "ready"]) {
+          const params = { threadId, name: "mobile", status, error: null };
+          emit({ method: "mcpServer/startupStatus/updated", params });
+        }
+      }
+      return false;
+    };
+    spawnMock.mockReturnValue(fake.child);
+    await new AppServerClient().runTurn({ prompt: "hi", config });
+    expect(warn).toHaveBeenCalledTimes(lines);
   });
 });
 

@@ -4,11 +4,13 @@ import { unrestrictedSandboxPolicy } from "./sandbox-policy.js";
 import { PRODUCT_NAME, PRODUCT_TITLE, PRODUCT_VERSION } from "./harness.js";
 import { logger, type ProgressReporter } from "./logger.js";
 import { resolveTimeoutMs } from "./exec-runner.js";
+import type { ThreadConfig } from "./mcp-set.js";
 import type { CodexResult } from "./types.js";
 import {
   HandshakeError,
   OverloadedError,
   ProtocolError,
+  RequestError,
   RequestTimeoutError,
   ServerCrashedError,
   SpawnError,
@@ -20,6 +22,7 @@ import {
   type ErrorNotification,
   type InitializeParams,
   type ItemNotification,
+  type McpServerStatusUpdatedNotification,
   type ThreadItemView,
   type ThreadLoadedListParams,
   type ThreadLoadedListResponse,
@@ -136,6 +139,17 @@ const SHUTDOWN_GRACE_MS = 5_000;
 const DISPOSE_TIMEOUT_MS = 10_000;
 
 /**
+ * How long a turn waits for its thread's MCP servers. Codex offers a turn only the
+ * tools of servers that are ready when it starts, so without the wait a review can
+ * run without the few servers it was given (measured on codex 0.178.0; they take
+ * about 1.2s). They all report "starting" as the thread opens, so none having done
+ * so within the first moment means there is nothing to wait for.
+ */
+const SERVERS_READY_TIMEOUT_MS = 5_000;
+const SERVERS_ANNOUNCED_MS = 250;
+const SERVERS_POLL_MS = 50;
+
+/**
  * Retry budget for a request the server rejects as overloaded (JSON-RPC -32001).
  * Overload is transient and the server stays alive, so the fix is to back off and
  * resend, not to fail the call or tear the server down. Delays sit between
@@ -167,6 +181,11 @@ export interface TurnOptions {
   effort?: string;
   /** Resume this thread instead of starting a new one. */
   resumeThreadId?: string | null;
+  /**
+   * Codex config override for this thread; see `mcpSetConfig`. May be a promise, so
+   * the turn already counts as in flight while the override is worked out.
+   */
+  config?: ThreadConfig | Promise<ThreadConfig | undefined>;
   progress?: ProgressReporter;
 }
 
@@ -485,27 +504,99 @@ export class AppServerClient {
     }
   }
 
+  /**
+   * Start or resume the turn's thread. If Codex rejects the config override the
+   * thread is opened without it: the call matters more than a smaller server set.
+   * `applied` is the override the thread was opened with.
+   */
+  async #openThread(
+    options: TurnOptions,
+    override: ThreadConfig | undefined,
+  ): Promise<{ started: ThreadStartedResult; applied: ThreadConfig | undefined }> {
+    const open = async (config: ThreadConfig | undefined) => {
+      const params = {
+        cwd: options.cwd,
+        sandbox: "danger-full-access",
+        model: options.model,
+        config,
+      } satisfies ThreadStartParams;
+      const started = options.resumeThreadId
+        ? await this.request<ThreadStartedResult>(Method.threadResume, {
+            ...params,
+            threadId: options.resumeThreadId,
+          } satisfies ThreadResumeParams)
+        : await this.request<ThreadStartedResult>(Method.threadStart, params);
+      return { started, applied: config };
+    };
+    try {
+      return await open(override);
+    } catch (error) {
+      const overridden = Object.keys(override ?? {}).length > 0;
+      if (!overridden || !(error instanceof RequestError)) throw error;
+      // Any refusal counts, as Codex's wording for a bad override is not fixed; one
+      // with another cause fails again below. The reason is left out: Codex may quote the config file in it.
+      logger.warn("Codex did not open the thread with the small MCP set; using the full set");
+      return open({});
+    }
+  }
+
+  /** Collect what Codex reports about starting MCP servers, for every thread. */
+  #watchServers(): { seen: McpServerStatusUpdatedNotification[]; stop: () => void } {
+    // Kept with the thread, as these can arrive before our thread's id is known.
+    const seen: McpServerStatusUpdatedNotification[] = [];
+    const stop = this.#onNotification((message) => {
+      if (message.method !== Notification.mcpServerStatus) return;
+      seen.push(message.params as McpServerStatusUpdatedNotification);
+    });
+    return { seen, stop };
+  }
+
+  /** Wait, for a bounded time, until no MCP server of the thread is still starting. */
+  async #serversSettled(
+    threadId: string,
+    seen: McpServerStatusUpdatedNotification[],
+  ): Promise<void> {
+    for (let waited = 0; waited < SERVERS_READY_TIMEOUT_MS; waited += SERVERS_POLL_MS) {
+      const status = new Map(
+        seen.filter((server) => server.threadId === threadId).map((s) => [s.name, s.status]),
+      );
+      const announced = status.size > 0 || waited >= SERVERS_ANNOUNCED_MS;
+      if (announced && ![...status.values()].includes("starting")) return;
+      await delay(SERVERS_POLL_MS);
+    }
+  }
+
   async #runTurn(options: TurnOptions): Promise<CodexResult> {
+    // Before `start`, so nothing comes between a finished handshake and its use.
+    const override = await options.config;
     await this.start();
     const child = this.#child;
+    const servers = this.#watchServers();
+    let threadId = "";
+    let applied: ThreadConfig | undefined;
+    try {
+      const opened = await this.#openThread(options, override);
+      applied = opened.applied;
+      threadId = opened.started.thread?.id ?? "";
+      if (!threadId) throw new ProtocolError("start response carried no thread id");
+      if (applied?.["mcp_servers"]) await this.#serversSettled(threadId, servers.seen);
+      return await this.#runTurnOnThread(threadId, child, options);
+    } finally {
+      servers.stop();
+      const off = (applied?.["mcp_servers"] ?? {}) as Record<string, unknown>;
+      if (servers.seen.some((server) => server.threadId === threadId && server.name in off)) {
+        logger.warn("Codex ignored the small MCP set and started servers it switches off");
+      }
+    }
+  }
 
+  /** Run the turn on `child`, the server that opened the thread. */
+  async #runTurnOnThread(
+    threadId: string,
+    child: ChildProcessWithoutNullStreams | null,
+    options: TurnOptions,
+  ): Promise<CodexResult> {
     const sandboxPolicy = unrestrictedSandboxPolicy();
-
-    const started = options.resumeThreadId
-      ? await this.request<ThreadStartedResult>(Method.threadResume, {
-          threadId: options.resumeThreadId,
-          cwd: options.cwd,
-          sandbox: "danger-full-access",
-          model: options.model,
-        } satisfies ThreadResumeParams)
-      : await this.request<ThreadStartedResult>(Method.threadStart, {
-          cwd: options.cwd,
-          sandbox: "danger-full-access",
-          model: options.model,
-        } satisfies ThreadStartParams);
-
-    const threadId = started.thread?.id;
-    if (!threadId) throw new ProtocolError("start response carried no thread id");
 
     const result: CodexResult = {
       threadId,
@@ -576,6 +667,8 @@ export class AppServerClient {
     completion.catch(() => {});
 
     try {
+      // It may have died since, and a replacement does not have the thread open.
+      if (this.#child !== child) throw new ServerCrashedError(null);
       options.progress?.report("Starting codex turn...");
       const turn = await this.request<TurnStartedResult>(Method.turnStart, {
         threadId,

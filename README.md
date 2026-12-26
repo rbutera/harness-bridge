@@ -159,12 +159,25 @@ Use `--local` instead to install into the current project.
 | `HARNESS_BRIDGE_CODEX_MAX_CONCURRENT` | Maximum simultaneous `codex exec` processes   | `4`       |
 | `HARNESS_BRIDGE_CODEX_BACKEND`        | `app-server` (default) or opt-out `exec`      | `app-server` |
 | `HARNESS_BRIDGE_CODEX_IDLE_TIMEOUT_MS` | Idle time before the Codex app-server is ended; `0` never ends it | `600000` |
+| `HARNESS_BRIDGE_CODEX_MCP_SERVERS`    | MCP servers for reviews and questions, comma-separated; `all` for every one | `serena,context7,github,exa` |
 
 The previous `BRIDGE_*` and `CODEX_BRIDGE_*` names remain accepted for compatibility. New configuration should use `HARNESS_BRIDGE_*`.
 
 ### Codex backends
 
 The **app-server backend is the default**. It keeps one persistent Codex process, supports first-class threads, and can interrupt active turns. After every turn the bridge unsubscribes the thread so the app-server unloads its per-thread MCP stack while the thread stays resumable. When no turn has been in flight for 10 minutes (`HARNESS_BRIDGE_CODEX_IDLE_TIMEOUT_MS`), the bridge ends the app-server and its MCP servers; the next call starts a new one, and earlier `threadId`s still resume. The app-server also ends when the calling harness goes away, after any running turn finishes. It requires codex >= 0.147.0; a missing or too-old codex produces an actionable error naming the fix.
+
+### MCP servers for reviews and questions
+
+Codex starts every MCP server in your `~/.codex/config.toml` for every call. To save that memory, `codex_query`, `codex_review_code`, `codex_review_plan`, `codex_explain_code` and `codex_plan_perf` start only `serena`, `context7`, `github` and `exa`, and of those only the ones you have configured. Your other servers, Codex plugins (their skills too) and app connectors are off for that call. `codex_implement` starts everything.
+
+- **One call:** every Codex tool takes an optional `allMcpServers`. Pass `true` when a review needs, say, a browser, or `false` to have `codex_implement` use the short list.
+- **Every call:** set `HARNESS_BRIDGE_CODEX_MCP_SERVERS` to your own comma-separated server names, or to `all` to start everything, whatever a call passes.
+- **Resumed threads:** the set belongs to the call, not the thread. A thread started with `codex_implement` and resumed with `codex_review_code` keeps its conversation but has only the short list for that turn; the other way round it gets everything.
+
+The bridge reads only the server names from `config.toml` and never changes the file. Servers written as inline tables, or in a project's own `.codex/config.toml`, are not recognized and stay on. If Codex rejects the short list, the call runs with everything and the bridge logs one line. The `exec` backend always starts everything.
+
+### Choosing the exec backend
 
 To opt back into the legacy `codex exec` backend (one subprocess per call):
 

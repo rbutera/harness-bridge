@@ -172,6 +172,21 @@ describe("AppServerClient idle shutdown", () => {
     },
   );
 
+  it("never ends the app-server while a call is still working out its config", async () => {
+    const server = createFakeServer();
+    spawnReturns(server);
+    const client = new AppServerClient({ idleTimeoutMs: IDLE_MS });
+    await client.runTurn({ prompt: "warm up" });
+    let ready = (_config: undefined) => {};
+    const config = new Promise<undefined>((done) => (ready = done));
+    const turn = client.runTurn({ prompt: "slow", config });
+    await vi.advanceTimersByTimeAsync(IDLE_MS * 5);
+    expect(server.stdinEnded).toBe(false);
+    ready(undefined);
+    await flush();
+    expect((await turn).threadId).toBe("T1");
+  });
+
   it("waits for the last of several overlapping turns", async () => {
     const server = createFakeServer();
     spawnReturns(server);
@@ -357,6 +372,50 @@ describe("a dying app-server never disturbs its replacement", () => {
     await flush();
     expect(await lost).toBe("lost");
     expect(methods(next)).toEqual(["initialize", "thread/resume", "turn/start"]);
+  });
+
+  it("does not use a replacement before its handshake when config was still pending", async () => {
+    const first = createFakeServer();
+    const next = createFakeServer();
+    next.hold = "initialize";
+    spawnReturns(first, next);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    await client.start();
+    let ready = (_config: undefined) => {};
+    const config = new Promise<undefined>((done) => (ready = done));
+    const early = client.runTurn({ prompt: "one", config });
+    await flush();
+    first.exit();
+    const other = client.runTurn({ prompt: "two" });
+    ready(undefined);
+    await flush();
+    expect(methods(next)).toEqual(["initialize"]);
+    next.release();
+    await flush();
+    expect((await early).threadId).toBe("T1");
+    expect((await other).threadId).toBe("T1");
+  });
+
+  it("fails a turn whose server dies while its MCP servers start", async () => {
+    const first = createFakeServer();
+    const next = createFakeServer();
+    next.hold = "initialize";
+    spawnReturns(first, next);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    const config = { mcp_servers: {} };
+    const lost = client.runTurn({ prompt: "one", config }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(methods(first)).toEqual(["initialize", "thread/start"]);
+    first.exit();
+    const other = client.runTurn({ prompt: "two" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    // The thread exists, so the caller still gets its id to resume it.
+    expect(await lost).toMatchObject({ threadId: "T1" });
+    expect(String(await lost)).toMatch(/app-server is not running/);
+    expect(methods(next)).toEqual(["initialize"]);
+    next.release();
+    await flush();
+    expect((await other).threadId).toBe("T1");
   });
 
   it("leaves the replacement alone when a later request on the old one times out", async () => {
