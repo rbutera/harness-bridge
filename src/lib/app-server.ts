@@ -140,10 +140,11 @@ const DISPOSE_TIMEOUT_MS = 10_000;
 
 /**
  * How long a turn waits for its thread's MCP servers. Codex offers a turn only the
- * tools of servers that are ready when it starts, so without the wait a review can
- * run without the few servers it was given (measured on codex 0.178.0; they take
- * about 1.2s). They all report "starting" as the thread opens, so none having done
- * so within the first moment means there is nothing to wait for.
+ * tools of servers that are ready when it starts, so without the wait a turn can miss
+ * some at random. Measured on codex 0.178.0: a short list is ready in about 1.2s, and
+ * 18 servers in 1.8 to 2.8s, so the limit leaves room for a busy machine. Servers
+ * report "starting" as the thread opens; none having done so within the first moment
+ * means there is nothing to wait for.
  */
 const SERVERS_READY_TIMEOUT_MS = 5_000;
 const SERVERS_ANNOUNCED_MS = 250;
@@ -551,18 +552,33 @@ export class AppServerClient {
     return { seen, stop };
   }
 
-  /** Wait, for a bounded time, until no MCP server of the thread is still starting. */
+  /**
+   * Wait, for a bounded time, until no MCP server of the thread is still starting,
+   * and log the ones the turn has to do without.
+   */
   async #serversSettled(
     threadId: string,
+    child: ChildProcessWithoutNullStreams | null,
     seen: McpServerStatusUpdatedNotification[],
   ): Promise<void> {
-    for (let waited = 0; waited < SERVERS_READY_TIMEOUT_MS; waited += SERVERS_POLL_MS) {
-      const status = new Map(
-        seen.filter((server) => server.threadId === threadId).map((s) => [s.name, s.status]),
-      );
+    const start = Date.now();
+    const status = new Map<string, string>();
+    for (;;) {
+      // Nothing more will come from a server that is gone; the turn then fails.
+      if (this.#child !== child) return;
+      for (const server of seen) {
+        if (server.threadId === threadId) status.set(server.name, server.status);
+      }
+      const waited = Date.now() - start;
+      if (waited >= SERVERS_READY_TIMEOUT_MS) break;
       const announced = status.size > 0 || waited >= SERVERS_ANNOUNCED_MS;
-      if (announced && ![...status.values()].includes("starting")) return;
+      if (announced && ![...status.values()].includes("starting")) break;
       await delay(SERVERS_POLL_MS);
+    }
+    const missing = [...status].filter(([, state]) => state !== "ready");
+    if (missing.length > 0) {
+      const names = missing.map(([name, state]) => `${name} (${state})`).join(", ");
+      logger.warn(`Codex starts this turn without these MCP servers: ${names}`);
     }
   }
 
@@ -579,7 +595,7 @@ export class AppServerClient {
       applied = opened.applied;
       threadId = opened.started.thread?.id ?? "";
       if (!threadId) throw new ProtocolError("start response carried no thread id");
-      if (applied?.["mcp_servers"]) await this.#serversSettled(threadId, servers.seen);
+      await this.#serversSettled(threadId, child, servers.seen);
       return await this.#runTurnOnThread(threadId, child, options);
     } finally {
       servers.stop();
