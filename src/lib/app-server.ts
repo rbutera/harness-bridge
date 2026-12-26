@@ -580,9 +580,7 @@ export class AppServerClient {
       threadId = opened.started.thread?.id ?? "";
       if (!threadId) throw new ProtocolError("start response carried no thread id");
       if (applied?.["mcp_servers"]) await this.#serversSettled(threadId, servers.seen);
-      // The thread lives in the server that opened it, not in a replacement.
-      if (this.#child !== child) throw new ServerCrashedError(null);
-      return await this.#runTurnOnThread(threadId, options);
+      return await this.#runTurnOnThread(threadId, child, options);
     } finally {
       servers.stop();
       const off = (applied?.["mcp_servers"] ?? {}) as Record<string, unknown>;
@@ -592,9 +590,12 @@ export class AppServerClient {
     }
   }
 
-  async #runTurnOnThread(threadId: string, options: TurnOptions): Promise<CodexResult> {
-    const child = this.#child;
-
+  /** Run the turn on `child`, the server that opened the thread. */
+  async #runTurnOnThread(
+    threadId: string,
+    child: ChildProcessWithoutNullStreams | null,
+    options: TurnOptions,
+  ): Promise<CodexResult> {
     const sandboxPolicy = unrestrictedSandboxPolicy();
 
     const result: CodexResult = {
@@ -666,6 +667,8 @@ export class AppServerClient {
     completion.catch(() => {});
 
     try {
+      // It may have died since, and a replacement does not have the thread open.
+      if (this.#child !== child) throw new ServerCrashedError(null);
       options.progress?.report("Starting codex turn...");
       const turn = await this.request<TurnStartedResult>(Method.turnStart, {
         threadId,

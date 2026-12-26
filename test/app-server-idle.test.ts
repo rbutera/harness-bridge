@@ -403,13 +403,15 @@ describe("a dying app-server never disturbs its replacement", () => {
     spawnReturns(first, next);
     const client = new AppServerClient({ idleTimeoutMs: 0 });
     const config = { mcp_servers: {} };
-    const lost = client.runTurn({ prompt: "one", config }).catch((error: Error) => error.message);
+    const lost = client.runTurn({ prompt: "one", config }).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(100);
     expect(methods(first)).toEqual(["initialize", "thread/start"]);
     first.exit();
     const other = client.runTurn({ prompt: "two" });
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(await lost).toMatch(/app-server is not running/);
+    // The thread exists, so the caller still gets its id to resume it.
+    expect(await lost).toMatchObject({ threadId: "T1" });
+    expect(String(await lost)).toMatch(/app-server is not running/);
     expect(methods(next)).toEqual(["initialize"]);
     next.release();
     await flush();
