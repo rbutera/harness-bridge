@@ -26,9 +26,10 @@ Pick the best tool based on the user's request:
 2. If the user references files, read them first for context
 3. Call the most specific Codex tool — prefer specialized tools over `codex_query`
 4. Always pass `workingDirectory` to every tool call
-5. Synthesize the response: summarize key findings, highlight important points, give actionable recommendations
-6. Only use `codex_implement` if the user explicitly asks Codex to make changes
-7. Do not pass a sandbox argument; Harness Bridge always runs Codex unrestricted
+5. Question and review tools give Codex only a few MCP servers. Pass `allMcpServers: true` if the task needs a browser, a device or a plugin
+6. Synthesize the response: summarize key findings, highlight important points, give actionable recommendations
+7. Only use `codex_implement` if the user explicitly asks Codex to make changes
+8. Do not pass a sandbox argument; Harness Bridge always runs Codex unrestricted
 
 ## Examples
 

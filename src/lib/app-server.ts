@@ -4,11 +4,13 @@ import { unrestrictedSandboxPolicy } from "./sandbox-policy.js";
 import { PRODUCT_NAME, PRODUCT_TITLE, PRODUCT_VERSION } from "./harness.js";
 import { logger, type ProgressReporter } from "./logger.js";
 import { resolveTimeoutMs } from "./exec-runner.js";
+import type { ThreadConfig } from "./mcp-set.js";
 import type { CodexResult } from "./types.js";
 import {
   HandshakeError,
   OverloadedError,
   ProtocolError,
+  RequestError,
   RequestTimeoutError,
   ServerCrashedError,
   SpawnError,
@@ -20,6 +22,7 @@ import {
   type ErrorNotification,
   type InitializeParams,
   type ItemNotification,
+  type McpServerStatusUpdatedNotification,
   type ThreadItemView,
   type ThreadLoadedListParams,
   type ThreadLoadedListResponse,
@@ -167,6 +170,11 @@ export interface TurnOptions {
   effort?: string;
   /** Resume this thread instead of starting a new one. */
   resumeThreadId?: string | null;
+  /**
+   * Codex config override for this thread; see `mcpSetConfig`. May be a promise, so
+   * the turn already counts as in flight while the override is worked out.
+   */
+  config?: ThreadConfig | Promise<ThreadConfig | undefined>;
   progress?: ProgressReporter;
 }
 
@@ -485,27 +493,82 @@ export class AppServerClient {
     }
   }
 
+  /**
+   * Start or resume the turn's thread. If Codex rejects the config override the
+   * thread is opened without it: the call matters more than a smaller server set.
+   * `applied` is the override the thread was opened with.
+   */
+  async #openThread(
+    options: TurnOptions,
+    override: ThreadConfig | undefined,
+  ): Promise<{ started: ThreadStartedResult; applied: ThreadConfig | undefined }> {
+    const open = async (config: ThreadConfig | undefined) => {
+      const params = {
+        cwd: options.cwd,
+        sandbox: "danger-full-access",
+        model: options.model,
+        config,
+      } satisfies ThreadStartParams;
+      const started = options.resumeThreadId
+        ? await this.request<ThreadStartedResult>(Method.threadResume, {
+            ...params,
+            threadId: options.resumeThreadId,
+          } satisfies ThreadResumeParams)
+        : await this.request<ThreadStartedResult>(Method.threadStart, params);
+      return { started, applied: config };
+    };
+    try {
+      return await open(override);
+    } catch (error) {
+      const overridden = Object.keys(override ?? {}).length > 0;
+      if (!overridden || !(error instanceof RequestError)) throw error;
+      // The reason is left out: Codex may quote the config file in it.
+      logger.warn("Codex did not open the thread with the small MCP set; using the full set");
+      return open({});
+    }
+  }
+
+  /**
+   * Watch which MCP servers Codex starts. Returns a function that ends the watch and
+   * logs a line if a server the thread's override switched off was among them.
+   */
+  #watchServers(): (threadId: string, applied: ThreadConfig | undefined) => void {
+    // Kept with the thread, as these can arrive before our thread's id is known.
+    const seen: McpServerStatusUpdatedNotification[] = [];
+    const stop = this.#onNotification((message) => {
+      if (message.method !== Notification.mcpServerStatus) return;
+      seen.push(message.params as McpServerStatusUpdatedNotification);
+    });
+    return (threadId, applied) => {
+      stop();
+      const off = (applied?.["mcp_servers"] ?? {}) as Record<string, unknown>;
+      if (seen.some((server) => server.threadId === threadId && server.name in off)) {
+        logger.warn("Codex ignored the small MCP set and started servers it switches off");
+      }
+    };
+  }
+
   async #runTurn(options: TurnOptions): Promise<CodexResult> {
     await this.start();
+    const override = await options.config;
+    const endWatch = this.#watchServers();
+    let threadId = "";
+    let applied: ThreadConfig | undefined;
+    try {
+      const opened = await this.#openThread(options, override);
+      applied = opened.applied;
+      threadId = opened.started.thread?.id ?? "";
+      if (!threadId) throw new ProtocolError("start response carried no thread id");
+      return await this.#runTurnOnThread(threadId, options);
+    } finally {
+      endWatch(threadId, applied);
+    }
+  }
+
+  async #runTurnOnThread(threadId: string, options: TurnOptions): Promise<CodexResult> {
     const child = this.#child;
 
     const sandboxPolicy = unrestrictedSandboxPolicy();
-
-    const started = options.resumeThreadId
-      ? await this.request<ThreadStartedResult>(Method.threadResume, {
-          threadId: options.resumeThreadId,
-          cwd: options.cwd,
-          sandbox: "danger-full-access",
-          model: options.model,
-        } satisfies ThreadResumeParams)
-      : await this.request<ThreadStartedResult>(Method.threadStart, {
-          cwd: options.cwd,
-          sandbox: "danger-full-access",
-          model: options.model,
-        } satisfies ThreadStartParams);
-
-    const threadId = started.thread?.id;
-    if (!threadId) throw new ProtocolError("start response carried no thread id");
 
     const result: CodexResult = {
       threadId,

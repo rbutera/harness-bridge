@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JsonRpcDecoder, encode, type JsonRpcMessage } from "../src/lib/jsonrpc.js";
 
 // Mock the codex child process so the client can be driven without spawning.
@@ -234,6 +234,75 @@ describe("AppServerClient thread lifecycle", () => {
     const client = new AppServerClient();
     const error = await client.runTurn({ prompt: "hi" }).catch((e: unknown) => e);
     expect((error as { threadId?: string }).threadId).toBe("T1");
+  });
+});
+
+describe("AppServerClient config override", () => {
+  const config = { mcp_servers: { mobile: { enabled: false } } };
+  const rejectOverride: RequestHook = (message, emit) => {
+    const sent = (message.params as { config?: Record<string, unknown> } | undefined)?.config;
+    if (!message.method?.startsWith("thread/") || !sent?.["mcp_servers"]) return false;
+    emit({ id: message.id, error: { code: -32600, message: "failed to load configuration" } });
+    return true;
+  };
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    spawnMock.mockReset();
+    warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => warn.mockRestore());
+
+  it.each([
+    [undefined, "thread/start"],
+    ["T1", "thread/resume"],
+  ])("falls back to the full set when Codex rejects it (thread %s)", async (resume, method) => {
+    const fake = createFakeChild("complete");
+    fake.onRequest = (message, emit) => {
+      if (rejectOverride(message, emit)) return true;
+      // The full set starts the very server the override was to switch off.
+      const params = { threadId: "T1", name: "mobile", status: "ready", error: null };
+      if (message.method === method) emit({ method: "mcpServer/startupStatus/updated", params });
+      return false;
+    };
+    spawnMock.mockReturnValue(fake.child);
+    const client = new AppServerClient();
+    const result = await client.runTurn({ prompt: "hi", resumeThreadId: resume, config });
+
+    expect(result.threadId).toBe("T1");
+    const opened = fake.sent.filter((m) => m.method === method);
+    expect(opened.map((m) => (m.params as { config?: unknown }).config)).toEqual([config, {}]);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the real error when the fallback fails as well", async () => {
+    const fake = createFakeChild("complete");
+    fake.onRequest = (message, emit) => {
+      if (message.method !== "thread/resume") return false;
+      emit({ id: message.id, error: { code: -32600, message: "no such thread" } });
+      return true;
+    };
+    spawnMock.mockReturnValue(fake.child);
+    const turn = new AppServerClient().runTurn({ prompt: "hi", resumeThreadId: "X", config });
+    await expect(turn).rejects.toThrow(/no such thread/);
+  });
+
+  it.each([
+    ["says so once when Codex starts a switched-off server anyway", "T1", 1],
+    ["ignores the same server starting for another thread", "T2", 0],
+  ])("%s", async (_name, threadId, lines) => {
+    const fake = createFakeChild("complete");
+    fake.onRequest = (message, emit) => {
+      if (message.method === "thread/start") {
+        for (const status of ["starting", "ready"]) {
+          const params = { threadId, name: "mobile", status, error: null };
+          emit({ method: "mcpServer/startupStatus/updated", params });
+        }
+      }
+      return false;
+    };
+    spawnMock.mockReturnValue(fake.child);
+    await new AppServerClient().runTurn({ prompt: "hi", config });
+    expect(warn).toHaveBeenCalledTimes(lines);
   });
 });
 

@@ -32,6 +32,7 @@ export type { ThreadUnsubscribeParams } from "../generated/v2/ThreadUnsubscribeP
 export type { ThreadReadParams } from "../generated/v2/ThreadReadParams.js";
 export type { ThreadLoadedListParams } from "../generated/v2/ThreadLoadedListParams.js";
 export type { ThreadLoadedListResponse } from "../generated/v2/ThreadLoadedListResponse.js";
+export type { McpServerStatusUpdatedNotification } from "../generated/v2/McpServerStatusUpdatedNotification.js";
 export type { SandboxMode } from "../generated/v2/SandboxMode.js";
 export type { SandboxPolicy } from "../generated/v2/SandboxPolicy.js";
 import type { TokenUsageBreakdown } from "../generated/v2/TokenUsageBreakdown.js";
@@ -56,6 +57,7 @@ export const Notification = {
   turnCompleted: "turn/completed",
   tokenUsageUpdated: "thread/tokenUsage/updated",
   error: "error",
+  mcpServerStatus: "mcpServer/startupStatus/updated",
 } as const;
 
 // --- Incoming reads: narrow views mirroring the generated shapes --------------

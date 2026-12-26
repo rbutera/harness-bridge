@@ -13,6 +13,7 @@ import { AppServerClient, isAppServerEnabled } from "./lib/app-server.js";
 import { createHarnessServer, HARNESSES, type HarnessAdapter } from "./lib/harness.js";
 import { CODEX_MODELS } from "./lib/types.js";
 import { resolveCodexModel } from "./lib/codex-model.js";
+import { mcpSetConfig } from "./lib/mcp-set.js";
 import type { CodexResult } from "./lib/types.js";
 
 /**
@@ -24,6 +25,24 @@ import type { CodexResult } from "./lib/types.js";
 const THREAD_ID_DESCRIPTION =
   "Continue a previous Codex conversation: pass the threadId returned by an earlier call. " +
   "Omit to start a fresh thread.";
+
+const ALL_MCP_SERVERS_DESCRIPTION =
+  "Whether Codex starts every MCP server the user has configured (browser, phone and desktop " +
+  "control, plugins) or only a short list for code and docs lookup. ";
+
+/** For tools that ask or review: the short list, unless the caller needs more. */
+const smallSetByDefault = z
+  .boolean()
+  .optional()
+  .default(false)
+  .describe(ALL_MCP_SERVERS_DESCRIPTION + "Set true if the task needs one of the others.");
+
+/** For tools that change things: everything, unless the caller declines it. */
+const fullSetByDefault = z
+  .boolean()
+  .optional()
+  .default(true)
+  .describe(ALL_MCP_SERVERS_DESCRIPTION + "Set false to save memory when the task needs none.");
 
 /** Caps concurrent `codex exec` subprocesses. See semaphore.ts. */
 const execSlots = new Semaphore(resolveMaxConcurrent());
@@ -97,6 +116,7 @@ async function runViaAppServer(
     workingDirectory?: string;
     model?: string;
     resumeThreadId: string | null;
+    allMcpServers: boolean;
     progress?: ProgressReporter;
   },
 ): Promise<CodexResult> {
@@ -106,6 +126,7 @@ async function runViaAppServer(
       cwd: options.workingDirectory,
       model: options.model,
       resumeThreadId: options.resumeThreadId,
+      config: mcpSetConfig(options.allMcpServers ? "full" : "small"),
       progress: options.progress,
     });
   } catch (error) {
@@ -128,10 +149,12 @@ interface CodexRunOptions {
   model?: string;
   /** Explicit thread to resume; echoed back from a prior call's response. */
   threadId?: string;
+  /** Start every configured MCP server rather than the short list (app-server only). */
+  allMcpServers: boolean;
   progress?: ProgressReporter;
 }
 
-async function runCodex(prompt: string, options: CodexRunOptions = {}): Promise<CodexResult> {
+async function runCodex(prompt: string, options: CodexRunOptions): Promise<CodexResult> {
   // Serialize concurrent turns that target the same explicit thread: a
   // conversation is sequential, so two turns resuming one thread at once would
   // race. Calls without a threadId are independent and skip the lock, staying
@@ -269,14 +292,16 @@ server.registerTool(
           "Override the Codex model. OMIT this unless explicitly told otherwise: when omitted, the Codex CLI uses the default from ~/.codex/config.toml, which is kept current. This enum may lag behind newly released models.",
         ),
       threadId: z.string().optional().describe(THREAD_ID_DESCRIPTION),
+      allMcpServers: smallSetByDefault,
     },
   },
-  async ({ prompt, workingDirectory, model, threadId }, extra) => {
+  async ({ prompt, workingDirectory, model, threadId, allMcpServers }, extra) => {
     const progress = createProgressReporter(extra.sendNotification, extra._meta?.progressToken);
     const parsed = await codexAdapter.run(prompt, {
       workingDirectory,
       model,
       threadId,
+      allMcpServers,
       progress,
     });
     return formatCodexResponse(parsed);
@@ -302,9 +327,10 @@ server.registerTool(
       context: z.string().optional().describe("Additional context about the codebase or changes"),
       workingDirectory: z.string().optional(),
       threadId: z.string().optional().describe(THREAD_ID_DESCRIPTION),
+      allMcpServers: smallSetByDefault,
     },
   },
-  async ({ target, focusAreas, context, workingDirectory, threadId }, extra) => {
+  async ({ target, focusAreas, context, workingDirectory, threadId, allMcpServers }, extra) => {
     const progress = createProgressReporter(extra.sendNotification, extra._meta?.progressToken);
     let prompt = `Review the following code changes. Provide specific, actionable feedback with line references.\n\nTarget: ${target}`;
     if (focusAreas) prompt += `\n\nFocus areas: ${focusAreas}`;
@@ -313,6 +339,7 @@ server.registerTool(
     const parsed = await codexAdapter.run(prompt, {
       workingDirectory,
       threadId,
+      allMcpServers,
       progress,
     });
     return formatCodexResponse(parsed);
@@ -334,9 +361,10 @@ server.registerTool(
         .describe("Known constraints: timeline, tech stack, compatibility"),
       workingDirectory: z.string().optional(),
       threadId: z.string().optional().describe(THREAD_ID_DESCRIPTION),
+      allMcpServers: smallSetByDefault,
     },
   },
-  async ({ plan, codebasePath, constraints, workingDirectory, threadId }, extra) => {
+  async ({ plan, codebasePath, constraints, workingDirectory, threadId, allMcpServers }, extra) => {
     const progress = createProgressReporter(extra.sendNotification, extra._meta?.progressToken);
     let prompt = `Critique this implementation plan. Identify gaps, risks, missing edge cases, and suggest improvements.\n\nPlan:\n${plan}`;
     if (codebasePath) prompt += `\n\nRelevant codebase: ${codebasePath}`;
@@ -345,6 +373,7 @@ server.registerTool(
     const parsed = await codexAdapter.run(prompt, {
       workingDirectory,
       threadId,
+      allMcpServers,
       progress,
     });
     return formatCodexResponse(parsed);
@@ -369,14 +398,16 @@ server.registerTool(
       context: z.string().optional().describe("Additional context about the codebase"),
       workingDirectory: z.string().optional(),
       threadId: z.string().optional().describe(THREAD_ID_DESCRIPTION),
+      allMcpServers: smallSetByDefault,
     },
   },
-  async ({ target, depth, context, workingDirectory, threadId }, extra) => {
+  async ({ target, depth, context, workingDirectory, threadId, allMcpServers }, extra) => {
     const progress = createProgressReporter(extra.sendNotification, extra._meta?.progressToken);
     const prompt = buildExplainCodePrompt({ target, depth, context });
     const parsed = await codexAdapter.run(prompt, {
       workingDirectory,
       threadId,
+      allMcpServers,
       progress,
     });
     return formatCodexResponse(parsed);
@@ -402,14 +433,19 @@ server.registerTool(
       context: z.string().optional().describe("Additional context about usage patterns"),
       workingDirectory: z.string().optional(),
       threadId: z.string().optional().describe(THREAD_ID_DESCRIPTION),
+      allMcpServers: smallSetByDefault,
     },
   },
-  async ({ target, metrics, constraints, context, workingDirectory, threadId }, extra) => {
+  async (
+    { target, metrics, constraints, context, workingDirectory, threadId, allMcpServers },
+    extra,
+  ) => {
     const progress = createProgressReporter(extra.sendNotification, extra._meta?.progressToken);
     const prompt = buildPlanPerfPrompt({ target, metrics, constraints, context });
     const parsed = await codexAdapter.run(prompt, {
       workingDirectory,
       threadId,
+      allMcpServers,
       progress,
     });
     return formatCodexResponse(parsed);
@@ -432,14 +468,16 @@ server.registerTool(
           "Override the Codex model. OMIT this unless explicitly told otherwise: when omitted, the Codex CLI uses the default from ~/.codex/config.toml, which is kept current. This enum may lag behind newly released models.",
         ),
       threadId: z.string().optional().describe(THREAD_ID_DESCRIPTION),
+      allMcpServers: fullSetByDefault,
     },
   },
-  async ({ task, workingDirectory, model, threadId }, extra) => {
+  async ({ task, workingDirectory, model, threadId, allMcpServers }, extra) => {
     const progress = createProgressReporter(extra.sendNotification, extra._meta?.progressToken);
     const parsed = await codexAdapter.run(task, {
       workingDirectory,
       model,
       threadId,
+      allMcpServers,
       progress,
     });
     return formatCodexResponse(parsed);

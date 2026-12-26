@@ -172,6 +172,21 @@ describe("AppServerClient idle shutdown", () => {
     },
   );
 
+  it("never ends the app-server while a call is still working out its config", async () => {
+    const server = createFakeServer();
+    spawnReturns(server);
+    const client = new AppServerClient({ idleTimeoutMs: IDLE_MS });
+    await client.runTurn({ prompt: "warm up" });
+    let ready = (_config: undefined) => {};
+    const config = new Promise<undefined>((done) => (ready = done));
+    const turn = client.runTurn({ prompt: "slow", config });
+    await vi.advanceTimersByTimeAsync(IDLE_MS * 5);
+    expect(server.stdinEnded).toBe(false);
+    ready(undefined);
+    await flush();
+    expect((await turn).threadId).toBe("T1");
+  });
+
   it("waits for the last of several overlapping turns", async () => {
     const server = createFakeServer();
     spawnReturns(server);

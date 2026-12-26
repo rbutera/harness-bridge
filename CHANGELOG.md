@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Question and review tools now start only the `serena`, `context7`, `github` and `exa` MCP servers instead of every configured one, and leave Codex plugins and app connectors off. `codex_implement` still starts everything. Every Codex tool takes an optional `allMcpServers` to choose per call; `HARNESS_BRIDGE_CODEX_MCP_SERVERS` changes the list, and `all` restores the old behaviour.
+
 ### Added
 
 - The bridge ends the Codex app-server, and with it any MCP servers still loaded, once no turn has been in flight for 10 minutes. The next call starts a new one and earlier `threadId`s still resume. Set `HARNESS_BRIDGE_CODEX_IDLE_TIMEOUT_MS` to change the time, or to `0` to turn this off.
