@@ -288,6 +288,57 @@ describe("AppServerClient config override", () => {
     expect(fake.sentMethods.filter((method) => method === "thread/resume")).toHaveLength(2);
   });
 
+  describe("waiting for the servers left on", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    /** Runs a turn whose thread reports `serena` as starting; returns what was sent. */
+    function startTurn(options: { config?: typeof config }) {
+      const fake = createFakeChild("complete");
+      let report = (_status: string) => {};
+      fake.onRequest = (message, emit) => {
+        if (message.method === "thread/start") {
+          report = (status) => {
+            const params = { threadId: "T1", name: "serena", status, error: null };
+            emit({ method: "mcpServer/startupStatus/updated", params });
+          };
+          report("starting");
+        }
+        return false;
+      };
+      spawnMock.mockReturnValue(fake.child);
+      const turn = new AppServerClient().runTurn({ prompt: "hi", ...options });
+      return { turn, sent: fake.sentMethods, report: (status: string) => report(status) };
+    }
+
+    it.each(["ready", "failed"])("starts the turn once they are %s", async (status) => {
+      const { turn, sent, report } = startTurn({ config });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(sent).toContain("thread/start");
+      expect(sent).not.toContain("turn/start");
+      report(status);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sent).toContain("turn/start");
+      await turn;
+    });
+
+    it("starts the turn anyway after five seconds", async () => {
+      const { turn, sent } = startTurn({ config });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(sent).not.toContain("turn/start");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(sent).toContain("turn/start");
+      await turn;
+    });
+
+    it("does not wait without a small set", async () => {
+      const { turn, sent } = startTurn({});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent).toContain("turn/start");
+      await turn;
+    });
+  });
+
   it.each([
     ["says so once when Codex starts a switched-off server anyway", "T1", 1],
     ["ignores the same server starting for another thread", "T2", 0],

@@ -139,6 +139,17 @@ const SHUTDOWN_GRACE_MS = 5_000;
 const DISPOSE_TIMEOUT_MS = 10_000;
 
 /**
+ * How long a turn waits for its thread's MCP servers. Codex offers a turn only the
+ * tools of servers that are ready when it starts, so without the wait a review can
+ * run without the few servers it was given (measured on codex 0.178.0; they take
+ * about 1.2s). They all report "starting" as the thread opens, so none having done
+ * so within the first moment means there is nothing to wait for.
+ */
+const SERVERS_READY_TIMEOUT_MS = 5_000;
+const SERVERS_ANNOUNCED_MS = 250;
+const SERVERS_POLL_MS = 50;
+
+/**
  * Retry budget for a request the server rejects as overloaded (JSON-RPC -32001).
  * Overload is transient and the server stays alive, so the fix is to back off and
  * resend, not to fail the call or tear the server down. Delays sit between
@@ -529,31 +540,37 @@ export class AppServerClient {
     }
   }
 
-  /**
-   * Watch which MCP servers Codex starts. Returns a function that ends the watch and
-   * logs a line if a server the thread's override switched off was among them.
-   */
-  #watchServers(): (threadId: string, applied: ThreadConfig | undefined) => void {
+  /** Collect what Codex reports about starting MCP servers, for every thread. */
+  #watchServers(): { seen: McpServerStatusUpdatedNotification[]; stop: () => void } {
     // Kept with the thread, as these can arrive before our thread's id is known.
     const seen: McpServerStatusUpdatedNotification[] = [];
     const stop = this.#onNotification((message) => {
       if (message.method !== Notification.mcpServerStatus) return;
       seen.push(message.params as McpServerStatusUpdatedNotification);
     });
-    return (threadId, applied) => {
-      stop();
-      const off = (applied?.["mcp_servers"] ?? {}) as Record<string, unknown>;
-      if (seen.some((server) => server.threadId === threadId && server.name in off)) {
-        logger.warn("Codex ignored the small MCP set and started servers it switches off");
-      }
-    };
+    return { seen, stop };
+  }
+
+  /** Wait, for a bounded time, until no MCP server of the thread is still starting. */
+  async #serversSettled(
+    threadId: string,
+    seen: McpServerStatusUpdatedNotification[],
+  ): Promise<void> {
+    for (let waited = 0; waited < SERVERS_READY_TIMEOUT_MS; waited += SERVERS_POLL_MS) {
+      const status = new Map(
+        seen.filter((server) => server.threadId === threadId).map((s) => [s.name, s.status]),
+      );
+      const announced = status.size > 0 || waited >= SERVERS_ANNOUNCED_MS;
+      if (announced && ![...status.values()].includes("starting")) return;
+      await delay(SERVERS_POLL_MS);
+    }
   }
 
   async #runTurn(options: TurnOptions): Promise<CodexResult> {
     // Before `start`, so nothing comes between a finished handshake and its use.
     const override = await options.config;
     await this.start();
-    const endWatch = this.#watchServers();
+    const servers = this.#watchServers();
     let threadId = "";
     let applied: ThreadConfig | undefined;
     try {
@@ -561,9 +578,14 @@ export class AppServerClient {
       applied = opened.applied;
       threadId = opened.started.thread?.id ?? "";
       if (!threadId) throw new ProtocolError("start response carried no thread id");
+      if (applied?.["mcp_servers"]) await this.#serversSettled(threadId, servers.seen);
       return await this.#runTurnOnThread(threadId, options);
     } finally {
-      endWatch(threadId, applied);
+      servers.stop();
+      const off = (applied?.["mcp_servers"] ?? {}) as Record<string, unknown>;
+      if (servers.seen.some((server) => server.threadId === threadId && server.name in off)) {
+        logger.warn("Codex ignored the small MCP set and started servers it switches off");
+      }
     }
   }
 
