@@ -181,6 +181,11 @@ export class AppServerClient {
   #child: ChildProcessWithoutNullStreams | null = null;
   #pending = new Map<number, Pending>();
   #notificationHandlers = new Set<(message: JsonRpcMessage) => void>();
+  /** Turns waiting for completion, which no pending request covers. */
+  #turnWaiters = new Set<{
+    child: ChildProcessWithoutNullStreams | null;
+    reject: (reason: Error) => void;
+  }>();
   #nextId = 0;
   #ready: Promise<void> | null = null;
   /** Turns between `runTurn` being called and it settling, start-up included. */
@@ -271,7 +276,14 @@ export class AppServerClient {
       clientInfo: { name: PRODUCT_NAME, title: PRODUCT_TITLE, version: PRODUCT_VERSION },
       capabilities: null,
     };
-    await this.request(Method.initialize, params);
+    try {
+      await this.request(Method.initialize, params);
+    } catch (error) {
+      // It may have refused the handshake and stayed alive; the next call spawns
+      // another, so this one must not be left running.
+      this.#discard(child);
+      throw error;
+    }
     initialized = true;
   }
 
@@ -292,7 +304,7 @@ export class AppServerClient {
   }
 
   /**
-   * Fail every request in flight on `child` and, if it is still the current server,
+   * Fail every request and running turn on `child` and, if it is still the current server,
    * reset the client so the next call spawns a fresh one. Called from the `error`
    * and `exit` handlers and safe to run more than once.
    */
@@ -302,6 +314,9 @@ export class AppServerClient {
       if (pending.timer) clearTimeout(pending.timer);
       this.#pending.delete(id);
       pending.reject(error);
+    }
+    for (const waiter of this.#turnWaiters) {
+      if (waiter.child === child) waiter.reject(error);
     }
     if (this.#child === child) this.#detach();
   }
@@ -317,10 +332,15 @@ export class AppServerClient {
   /**
    * Tear the app-server down after it stops answering, so the next call spawns a
    * fresh one rather than queueing behind a wedged process. Killing the child
-   * fires its `exit` handler, which fails every remaining in-flight call.
+   * fires its `exit` handler, which fails every remaining in-flight call. Takes the
+   * child the caller was talking to, which may no longer be the current one.
    */
-  #markUnhealthy(): void {
-    this.#detach()?.kill();
+  #discard(child: ChildProcessWithoutNullStreams): void {
+    if (this.#child === child) this.#detach();
+    child.kill("SIGTERM");
+    const kill = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_GRACE_MS);
+    kill.unref?.();
+    child.once("exit", () => clearTimeout(kill));
   }
 
   /**
@@ -427,7 +447,7 @@ export class AppServerClient {
           // Only act if we still own this id; a response may have raced in.
           if (!this.#pending.delete(id)) return;
           reject(new RequestTimeoutError(method, timeoutMs));
-          this.#markUnhealthy();
+          this.#discard(child);
         }, timeoutMs);
         pending.timer.unref?.();
       }
@@ -465,6 +485,7 @@ export class AppServerClient {
 
   async #runTurn(options: TurnOptions): Promise<CodexResult> {
     await this.start();
+    const child = this.#child;
 
     const sandboxPolicy = unrestrictedSandboxPolicy();
 
@@ -495,7 +516,9 @@ export class AppServerClient {
 
     let unsubscribe: () => void = () => {};
     const completion = new Promise<void>((resolve, reject) => {
-      unsubscribe = this.#onNotification((message) => {
+      const waiter = { child, reject };
+      this.#turnWaiters.add(waiter);
+      const stopListening = this.#onNotification((message) => {
         const params = message.params;
         switch (message.method) {
           case Notification.itemCompleted: {
@@ -541,7 +564,14 @@ export class AppServerClient {
           }
         }
       });
+      unsubscribe = () => {
+        stopListening();
+        this.#turnWaiters.delete(waiter);
+      };
     });
+    // It can reject while `turn/start` is still being awaited; the await below
+    // reports it, so this only keeps Node from calling it unhandled.
+    completion.catch(() => {});
 
     try {
       options.progress?.report("Starting codex turn...");

@@ -457,6 +457,9 @@ async function main() {
   // act on that, and a live app-server child would keep this process running with
   // its helpers for good. Once the child is gone, Node exits by itself.
   process.stdin.once("close", () => appServer.closeWhenIdle());
+  // A turn still running then writes to a closed pipe; unhandled, that error would
+  // crash the bridge in the middle of the turn.
+  process.stdout.on("error", () => appServer.closeWhenIdle());
   logger.info("harness-bridge codex adapter started on stdio");
 }
 

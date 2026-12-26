@@ -21,6 +21,10 @@ interface FakeServer {
   signals: string[];
   /** Hold the reply to this method until `release` is called. */
   hold?: string;
+  /** Answer this method with an error. */
+  rejects?: string;
+  /** Accept turns without ever completing them. */
+  silentTurns?: boolean;
   release: () => void;
   exit: () => void;
   write: (raw: string) => void;
@@ -51,11 +55,15 @@ function createFakeServer(options: { stubborn?: boolean; slowExit?: boolean } = 
   };
 
   const reply = (message: JsonRpcMessage) => {
+    if (message.method === fake.rejects) {
+      fake.write(encode({ id: message.id, error: { code: -32600, message: "rejected" } }));
+      return;
+    }
     const params = (message.params ?? {}) as { threadId?: string };
     const threadId = params.threadId ?? "T1";
     const result = message.method?.startsWith("thread/") ? { thread: { id: threadId } } : {};
     fake.write(encode({ id: message.id, result }));
-    if (message.method === "turn/start") {
+    if (message.method === "turn/start" && !fake.silentTurns) {
       fake.write(encode({ method: "turn/completed", params: { threadId } }));
     }
   };
@@ -136,10 +144,20 @@ describe("AppServerClient idle shutdown", () => {
   it.each(["initialize", "thread/start", "turn/start", "thread/unsubscribe"])(
     "never ends the app-server while a call is waiting on %s",
     async (method) => {
-      const server = createFakeServer();
-      server.hold = method;
-      spawnReturns(server);
+      const warm = createFakeServer();
+      const next = createFakeServer();
+      spawnReturns(warm, next);
       const client = new AppServerClient({ idleTimeoutMs: IDLE_MS });
+      // Leave an idle timer about to fire, so the call has to stop it.
+      await client.runTurn({ prompt: "warm up" });
+      await vi.advanceTimersByTimeAsync(IDLE_MS - 1);
+      let server = warm;
+      if (method === "initialize") {
+        warm.exit();
+        server = next;
+      }
+      server.sent.length = 0;
+      server.hold = method;
       const turn = client.runTurn({ prompt: "slow" });
       // Below the 10s unsubscribe bound, far above the idle time.
       await vi.advanceTimersByTimeAsync(IDLE_MS * 9);
@@ -262,7 +280,66 @@ describe("AppServerClient.closeWhenIdle", () => {
   });
 });
 
+describe("app-servers that fail are not left behind", () => {
+  it("fails a running turn when its server crashes, so the replacement can go idle", async () => {
+    const first = createFakeServer();
+    const second = createFakeServer();
+    first.silentTurns = true;
+    spawnReturns(first, second);
+    const client = new AppServerClient({ idleTimeoutMs: IDLE_MS });
+    const turn = client.runTurn({ prompt: "one" }).catch((error: Error) => error.message);
+    await flush();
+    expect(methods(first)).toContain("turn/start");
+    first.exit();
+    await flush();
+    expect(await turn).toMatch(/exited with code 0/);
+
+    await client.runTurn({ prompt: "two" });
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    expect(second.stdinEnded).toBe(true);
+  });
+
+  it("kills a wedged server that ignores SIGTERM", async () => {
+    const server = createFakeServer({ stubborn: true });
+    server.hold = "mock/hang";
+    spawnReturns(server);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    await client.start();
+    const hung = client.request("mock/hang", {}, 30).catch((error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await hung).toMatch(/timed out/);
+    expect(server.signals).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  it("ends a server that rejects the handshake but stays alive", async () => {
+    const server = createFakeServer();
+    server.rejects = "initialize";
+    spawnReturns(server);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    await expect(client.runTurn({ prompt: "hi" })).rejects.toThrow(/rejected/);
+    expect(server.signals).toEqual(["SIGTERM"]);
+  });
+});
+
 describe("a dying app-server never disturbs its replacement", () => {
+  it("leaves the replacement alone when a later request on the old one times out", async () => {
+    const wedged = createFakeServer({ stubborn: true });
+    const next = createFakeServer();
+    wedged.hold = "mock/hang";
+    spawnReturns(wedged, next);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    await client.start();
+    const swallow = (error: Error) => error.message;
+    const early = client.request("mock/hang", {}, 30).catch(swallow);
+    const late = client.request("mock/hang", {}, 60).catch(swallow);
+    await vi.advanceTimersByTimeAsync(30);
+    await client.runTurn({ prompt: "hi" });
+    await vi.advanceTimersByTimeAsync(30);
+    expect(await early).toMatch(/timed out/);
+    expect(await late).toMatch(/timed out/);
+    expect(next.signals).toEqual([]);
+  });
+
   it("fails only its own requests when it exits after the next one started", async () => {
     const wedged = createFakeServer({ stubborn: true });
     const next = createFakeServer();

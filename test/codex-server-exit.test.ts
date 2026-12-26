@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 /** A `codex` that answers one turn and, like the real one, exits when stdin closes. */
 const FAKE_CODEX = `#!/usr/bin/env node
@@ -16,6 +16,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   setTimeout(() => {
     send({ method: "item/completed", params: { threadId: "T1", item: { type: "agentMessage", text: "pong" } } });
     send({ method: "turn/completed", params: { threadId: "T1" } });
+    fs.writeFileSync(process.env.FAKE_CODEX_PID_FILE + ".done", "");
   }, 300);
 }).on("close", () => process.exit(0));
 setInterval(() => {}, 1000);
@@ -38,8 +39,8 @@ function isAlive(pid: number): boolean {
   }
 }
 
-it.each(["before", "after"])(
-  "ends itself and the app-server when its parent goes away %s the answer",
+it.each(["after the answer", "during a turn", "during a turn, both pipes gone"])(
+  "ends itself and the app-server when its parent goes away %s",
   async (when) => {
     const pidFile = join(dir, "codex.pid");
     const bridge = spawn(process.execPath, ["--import", "tsx", resolve("src/codex-server.ts")], {
@@ -73,15 +74,26 @@ it.each(["before", "after"])(
       send({
         id: 2,
         method: "tools/call",
-        params: { name: "codex_query", arguments: { prompt: "ping" } },
+        params: {
+          name: "codex_query",
+          arguments: { prompt: "ping" },
+          _meta: { progressToken: "p" },
+        },
       });
 
-      if (when === "after") await answered;
+      if (when === "after the answer") await answered;
+      const bothPipes = when.endsWith("both pipes gone");
+      if (bothPipes) {
+        // Let the turn start, so its later output meets a closed pipe.
+        await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), 5_000);
+        bridge.stdout.destroy();
+      }
       bridge.stdin.end();
 
       expect(await exited).toBe(0);
-      // A turn that was already asked for still finishes and is answered.
-      expect(output).toContain("pong");
+      // A turn that was already asked for still finishes.
+      expect(existsSync(`${pidFile}.done`)).toBe(true);
+      if (!bothPipes) expect(output).toContain("pong");
       expect(existsSync(pidFile)).toBe(true);
       expect(isAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
     } finally {
