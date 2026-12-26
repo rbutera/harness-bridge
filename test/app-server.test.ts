@@ -292,50 +292,82 @@ describe("AppServerClient config override", () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
 
-    /** Runs a turn whose thread reports `serena` as starting; returns what was sent. */
-    function startTurn(options: { config?: typeof config }) {
+    /** Runs a turn whose thread reports two servers as starting. */
+    function startTurn(options: { config?: Record<string, never> | typeof config }) {
       const fake = createFakeChild("complete");
-      let report = (_status: string) => {};
+      let send = (_message: JsonRpcMessage) => {};
+      const report = (name: string, status: string, threadId = "T1") => {
+        const params = { threadId, name, status, error: null };
+        send({ method: "mcpServer/startupStatus/updated", params });
+      };
       fake.onRequest = (message, emit) => {
+        send = emit;
         if (message.method === "thread/start") {
-          report = (status) => {
-            const params = { threadId: "T1", name: "serena", status, error: null };
-            emit({ method: "mcpServer/startupStatus/updated", params });
-          };
-          report("starting");
+          report("serena", "starting");
+          report("github", "starting");
+          report("elsewhere", "starting", "T2");
         }
         return false;
       };
       spawnMock.mockReturnValue(fake.child);
       const turn = new AppServerClient().runTurn({ prompt: "hi", ...options });
-      return { turn, sent: fake.sentMethods, report: (status: string) => report(status) };
+      return { turn, sent: fake.sentMethods, report };
     }
 
-    it.each(["ready", "failed"])("starts the turn once they are %s", async (status) => {
-      const { turn, sent, report } = startTurn({ config });
-      await vi.advanceTimersByTimeAsync(2_000);
-      expect(sent).toContain("thread/start");
-      expect(sent).not.toContain("turn/start");
-      report(status);
-      await vi.advanceTimersByTimeAsync(100);
-      expect(sent).toContain("turn/start");
-      await turn;
+    // The small set, the full set, and no override at all.
+    describe.each([[config], [{}], [undefined]])("with config %j", (used) => {
+      it("starts the turn once all of them are ready, and logs nothing", async () => {
+        const { turn, sent, report } = startTurn({ config: used });
+        await vi.advanceTimersByTimeAsync(1_000);
+        report("serena", "ready");
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent).toContain("thread/start");
+        expect(sent).not.toContain("turn/start");
+        report("github", "ready");
+        await vi.advanceTimersByTimeAsync(100);
+        expect(sent).toContain("turn/start");
+        await turn;
+        expect(warn).not.toHaveBeenCalled();
+      });
+
+      it("does not hold the turn for one that failed, and names it", async () => {
+        const { turn, sent, report } = startTurn({ config: used });
+        report("serena", "ready");
+        await vi.advanceTimersByTimeAsync(0);
+        report("serena", "ready");
+        report("github", "failed");
+        await vi.advanceTimersByTimeAsync(100);
+        expect(sent).toContain("turn/start");
+        await turn;
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0])).toMatch(/github \(failed\)/);
+        expect(String(warn.mock.calls[0])).not.toMatch(/serena|elsewhere/);
+      });
+
+      it("goes on without a slow one after five seconds, and names it", async () => {
+        const { turn, sent, report } = startTurn({ config: used });
+        await vi.advanceTimersByTimeAsync(100);
+        report("serena", "ready");
+        await vi.advanceTimersByTimeAsync(4_800);
+        expect(sent).not.toContain("turn/start");
+        await vi.advanceTimersByTimeAsync(200);
+        expect(sent).toContain("turn/start");
+        await turn;
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0])).toMatch(/github \(starting\)/);
+      });
     });
 
-    it("starts the turn anyway after five seconds", async () => {
-      const { turn, sent } = startTurn({ config });
-      await vi.advanceTimersByTimeAsync(4_900);
-      expect(sent).not.toContain("turn/start");
+    it("barely waits when no server reports that it is starting", async () => {
+      const fake = createFakeChild("complete");
+      spawnMock.mockReturnValue(fake.child);
+      const turn = new AppServerClient().runTurn({ prompt: "hi" });
       await vi.advanceTimersByTimeAsync(200);
-      expect(sent).toContain("turn/start");
+      expect(fake.sentMethods).not.toContain("turn/start");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fake.sentMethods).toContain("turn/start");
       await turn;
-    });
-
-    it("does not wait without a small set", async () => {
-      const { turn, sent } = startTurn({});
-      await vi.advanceTimersByTimeAsync(0);
-      expect(sent).toContain("turn/start");
-      await turn;
+      expect(warn).not.toHaveBeenCalled();
     });
   });
 

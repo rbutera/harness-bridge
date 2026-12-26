@@ -23,6 +23,8 @@ interface FakeServer {
   hold?: string;
   /** Answer this method with an error. */
   rejects?: string;
+  /** Say nothing about MCP servers when a thread opens. */
+  silentServers?: boolean;
   /** Accept turns without ever completing them. */
   silentTurns?: boolean;
   release: () => void;
@@ -63,6 +65,11 @@ function createFakeServer(options: { stubborn?: boolean; slowExit?: boolean } = 
     const threadId = params.threadId ?? "T1";
     const result = message.method?.startsWith("thread/") ? { thread: { id: threadId } } : {};
     fake.write(encode({ id: message.id, result }));
+    if (/^thread\/(start|resume)$/.test(message.method ?? "") && !fake.silentServers) {
+      // Ready at once, so a turn starts without the clock having to move.
+      const params = { threadId, name: "serena", status: "ready", error: null };
+      fake.write(encode({ method: "mcpServer/startupStatus/updated", params }));
+    }
     if (message.method === "turn/start" && !fake.silentTurns) {
       fake.write(encode({ method: "turn/completed", params: { threadId } }));
     }
@@ -402,13 +409,14 @@ describe("a dying app-server never disturbs its replacement", () => {
     next.hold = "initialize";
     spawnReturns(first, next);
     const client = new AppServerClient({ idleTimeoutMs: 0 });
-    const config = { mcp_servers: {} };
-    const lost = client.runTurn({ prompt: "one", config }).catch((error: unknown) => error);
+    first.silentServers = true;
+    const lost = client.runTurn({ prompt: "one" }).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(100);
     expect(methods(first)).toEqual(["initialize", "thread/start"]);
     first.exit();
     const other = client.runTurn({ prompt: "two" });
-    await vi.advanceTimersByTimeAsync(5_000);
+    // Noticed at the next look, not at the end of the wait.
+    await vi.advanceTimersByTimeAsync(50);
     // The thread exists, so the caller still gets its id to resume it.
     expect(await lost).toMatchObject({ threadId: "T1" });
     expect(String(await lost)).toMatch(/app-server is not running/);
