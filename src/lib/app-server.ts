@@ -100,6 +100,34 @@ function resolveRequestTimeoutMs(env: Record<string, string | undefined> = proce
 }
 
 /**
+ * How long the app-server may sit with no turn in flight before the bridge ends it.
+ *
+ * Unsubscribing a thread lets Codex unload its MCP servers, but that depends on
+ * every thread being found and released, and the app-server itself stays resident
+ * for the life of the session. Ending the process bounds both. The next call spawns
+ * a new one, and threads resume by id because they live in Codex's own storage.
+ */
+export const IDLE_TIMEOUT_ENV_VAR = "HARNESS_BRIDGE_CODEX_IDLE_TIMEOUT_MS";
+export const DEFAULT_IDLE_TIMEOUT_MS = 600_000;
+
+/** Node runs a timer longer than this immediately, so a larger value is capped. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** `0` turns idle shutdown off. Anything that is not a number >= 0 gets the default. */
+export function resolveIdleTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env[IDLE_TIMEOUT_ENV_VAR]?.trim();
+  if (!raw) return DEFAULT_IDLE_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_IDLE_TIMEOUT_MS;
+  return Math.min(parsed, MAX_TIMER_MS);
+}
+
+/** How long a closing app-server gets at each step: stdin closed, SIGTERM, SIGKILL. */
+const SHUTDOWN_GRACE_MS = 5_000;
+
+/**
  * Best-effort thread unsubscribe must never hold up a completed turn. If the
  * server is too wedged to answer a `thread/unsubscribe` in this window, the
  * leaked stack is a smaller problem than blocking the caller, so we give up and
@@ -124,6 +152,8 @@ function delay(ms: number): Promise<void> {
 }
 
 interface Pending {
+  /** The process this request was written to; only its exit fails the request. */
+  child: ChildProcessWithoutNullStreams;
   method: string;
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
@@ -149,17 +179,21 @@ export interface TurnOptions {
  */
 export class AppServerClient {
   #child: ChildProcessWithoutNullStreams | null = null;
-  #decoder = new JsonRpcDecoder();
   #pending = new Map<number, Pending>();
   #notificationHandlers = new Set<(message: JsonRpcMessage) => void>();
   #nextId = 0;
   #ready: Promise<void> | null = null;
-  /**
-   * True once `initialize` has been answered. Distinguishes a child that dies
-   * mid-handshake (an old/missing subcommand — a `HandshakeError`) from one that
-   * crashes after it was working (a `ServerCrashedError`).
-   */
-  #initialized = false;
+  /** Turns between `runTurn` being called and it settling, start-up included. */
+  #activeTurns = 0;
+  readonly #idleTimeoutMs: number;
+  #idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Settles once the app-server we last shut down is gone. */
+  #closing: Promise<void> | null = null;
+  #closeWhenIdle = false;
+
+  constructor(options: { idleTimeoutMs?: number } = {}) {
+    this.#idleTimeoutMs = options.idleTimeoutMs ?? resolveIdleTimeoutMs();
+  }
 
   /**
    * Spawn and initialize the app-server, at most once.
@@ -174,14 +208,20 @@ export class AppServerClient {
    * caching the rejection forever.
    */
   start(): Promise<void> {
-    this.#ready ??= this.#doStart().catch((error: unknown) => {
-      this.#ready = null;
+    if (this.#ready) return this.#ready;
+    const ready = this.#doStart().catch((error: unknown) => {
+      if (this.#ready === ready) this.#ready = null;
       throw error;
     });
-    return this.#ready;
+    this.#ready = ready;
+    return ready;
   }
 
   async #doStart(): Promise<void> {
+    // Let a server we are shutting down leave first, so a thread is never open in
+    // two of them and their helpers never pile up. Bounded by `#shutdown`.
+    if (this.#closing) await this.#closing;
+
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn("codex", ["app-server"], { stdio: ["pipe", "pipe", "pipe"] });
@@ -189,31 +229,42 @@ export class AppServerClient {
       throw new SpawnError(cause);
     }
     this.#child = child;
-    this.#initialized = false;
+    // Both belong to this process, not to the client: a server on its way out can
+    // still emit output or exit after its replacement has started.
+    const decoder = new JsonRpcDecoder();
+    // Distinguishes a child that dies mid-handshake (an old/missing subcommand, a
+    // `HandshakeError`) from one that crashes after it was working.
+    let initialized = false;
 
     child.stdout.on("data", (chunk: Buffer) => {
-      for (const message of this.#decoder.push(chunk.toString())) {
+      for (const message of decoder.push(chunk.toString())) {
         this.#dispatch(message);
       }
     });
     child.stderr.on("data", (chunk: Buffer) => {
       logger.debug(`[app-server:stderr] ${chunk.toString().replace(/\n$/, "")}`);
     });
+    // Writing to, or closing, the pipe of a process that just died raises EPIPE
+    // here. The `exit` handler deals with the death; unhandled, this would take the
+    // whole bridge down.
+    child.stdin.on("error", (error: Error) => {
+      logger.debug(`app-server stdin: ${error.message}`);
+    });
     // A spawn-level failure (ENOENT when codex is not on PATH, EACCES, …) arrives
     // as an `error` event, not `exit`, and the process never runs. Without this
     // handler the pending `initialize` would hang until its timeout; instead we
     // fail every waiter now with an actionable "is codex installed?" message.
     child.on("error", (cause: Error) => {
-      this.#failAllPending(new SpawnError(cause));
+      this.#failPending(child, new SpawnError(cause));
     });
     child.on("exit", (code: number | null) => {
       // A child that exits before the handshake completes almost always means a
       // codex too old to expose `app-server`; one that exits after means a crash.
       // Either way every in-flight call is failed rather than left hanging.
-      const error = this.#initialized
+      const error = initialized
         ? new ServerCrashedError(code)
         : new HandshakeError(`process exited with code ${code} during initialize`);
-      this.#failAllPending(error);
+      this.#failPending(child, error);
     });
 
     const params: InitializeParams = {
@@ -221,7 +272,7 @@ export class AppServerClient {
       capabilities: null,
     };
     await this.request(Method.initialize, params);
-    this.#initialized = true;
+    initialized = true;
   }
 
   #dispatch(message: JsonRpcMessage): void {
@@ -241,20 +292,26 @@ export class AppServerClient {
   }
 
   /**
-   * Fail every in-flight request and reset the client so the next call spawns a
-   * fresh, re-initialized server. Called from the `error` and `exit` handlers and
-   * safe to run more than once (a cleared pending map makes a second call a
-   * no-op).
+   * Fail every request in flight on `child` and, if it is still the current server,
+   * reset the client so the next call spawns a fresh one. Called from the `error`
+   * and `exit` handlers and safe to run more than once.
    */
-  #failAllPending(error: Error): void {
-    for (const pending of this.#pending.values()) {
+  #failPending(child: ChildProcessWithoutNullStreams, error: Error): void {
+    for (const [id, pending] of this.#pending) {
+      if (pending.child !== child) continue;
       if (pending.timer) clearTimeout(pending.timer);
+      this.#pending.delete(id);
       pending.reject(error);
     }
-    this.#pending.clear();
+    if (this.#child === child) this.#detach();
+  }
+
+  /** Forget the current server, so the next call spawns a fresh one. */
+  #detach(): ChildProcessWithoutNullStreams | null {
+    const child = this.#child;
     this.#child = null;
     this.#ready = null;
-    this.#initialized = false;
+    return child;
   }
 
   /**
@@ -263,11 +320,63 @@ export class AppServerClient {
    * fires its `exit` handler, which fails every remaining in-flight call.
    */
   #markUnhealthy(): void {
-    const child = this.#child;
-    this.#child = null;
-    this.#ready = null;
-    this.#initialized = false;
-    child?.kill();
+    this.#detach()?.kill();
+  }
+
+  /**
+   * End an app-server that has no turn in flight. Closing its stdin lets Codex stop
+   * its own MCP servers and exit; signals follow only if it does not. The client is
+   * detached first, in the same tick, so a call arriving from here on can never be
+   * written to the server that is leaving.
+   */
+  #shutdown(reason: string): void {
+    const child = this.#detach();
+    if (!child) return;
+    logger.debug(`ending the codex app-server: ${reason}`);
+
+    const closing = new Promise<void>((resolve) => {
+      const terminate = setTimeout(() => child.kill("SIGTERM"), SHUTDOWN_GRACE_MS);
+      const kill = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolve();
+      }, SHUTDOWN_GRACE_MS * 2);
+      child.once("exit", () => {
+        clearTimeout(terminate);
+        clearTimeout(kill);
+        resolve();
+      });
+    }).then(() => {
+      if (this.#closing === closing) this.#closing = null;
+    });
+    this.#closing = closing;
+    child.stdin.end();
+  }
+
+  #turnSettled(): void {
+    this.#activeTurns -= 1;
+    if (this.#activeTurns > 0) return;
+    if (this.#closeWhenIdle) {
+      this.#shutdown("the bridge is closing");
+    } else if (this.#idleTimeoutMs > 0) {
+      this.#idleTimer = setTimeout(
+        () => {
+          this.#shutdown(`idle for ${this.#idleTimeoutMs}ms`);
+        },
+        this.#idleTimeoutMs,
+      );
+      this.#idleTimer.unref?.();
+    }
+  }
+
+  /**
+   * End the app-server as soon as no turn is in flight, now if there is none. For
+   * when the bridge's own client has gone: the running child would otherwise keep
+   * the bridge process alive with nobody left to call it.
+   */
+  closeWhenIdle(): void {
+    this.#closeWhenIdle = true;
+    clearTimeout(this.#idleTimer);
+    if (this.#activeTurns === 0) this.#shutdown("the bridge is closing");
   }
 
   /**
@@ -306,6 +415,7 @@ export class AppServerClient {
     const id = ++this.#nextId;
     return new Promise<T>((resolve, reject) => {
       const pending: Pending = {
+        child,
         method,
         resolve: (value) => {
           resolve(value as T);
@@ -342,6 +452,18 @@ export class AppServerClient {
    * produces, so this is a drop-in replacement for `runCodex`.
    */
   async runTurn(options: TurnOptions): Promise<CodexResult> {
+    // Counted before the first await, so the idle timer cannot fire between a call
+    // arriving and its turn starting.
+    this.#activeTurns += 1;
+    clearTimeout(this.#idleTimer);
+    try {
+      return await this.#runTurn(options);
+    } finally {
+      this.#turnSettled();
+    }
+  }
+
+  async #runTurn(options: TurnOptions): Promise<CodexResult> {
     await this.start();
 
     const sandboxPolicy = unrestrictedSandboxPolicy();
@@ -624,13 +746,5 @@ export class AppServerClient {
         break;
       }
     }
-  }
-
-  /** Shut the app-server down. */
-  stop(): void {
-    this.#child?.kill();
-    this.#ready = null;
-    this.#child = null;
-    this.#initialized = false;
   }
 }

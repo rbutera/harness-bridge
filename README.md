@@ -158,12 +158,13 @@ Use `--local` instead to install into the current project.
 | `HARNESS_BRIDGE_DEPTH`                | Recursion depth propagated to child harnesses | `0`       |
 | `HARNESS_BRIDGE_CODEX_MAX_CONCURRENT` | Maximum simultaneous `codex exec` processes   | `4`       |
 | `HARNESS_BRIDGE_CODEX_BACKEND`        | `app-server` (default) or opt-out `exec`      | `app-server` |
+| `HARNESS_BRIDGE_CODEX_IDLE_TIMEOUT_MS` | Idle time before the Codex app-server is ended; `0` never ends it | `600000` |
 
 The previous `BRIDGE_*` and `CODEX_BRIDGE_*` names remain accepted for compatibility. New configuration should use `HARNESS_BRIDGE_*`.
 
 ### Codex backends
 
-The **app-server backend is the default**. It keeps one persistent Codex process, supports first-class threads, and can interrupt active turns. After every turn the bridge unsubscribes the thread so the app-server unloads its per-thread MCP stack while the thread stays resumable. It requires codex >= 0.147.0; a missing or too-old codex produces an actionable error naming the fix.
+The **app-server backend is the default**. It keeps one persistent Codex process, supports first-class threads, and can interrupt active turns. After every turn the bridge unsubscribes the thread so the app-server unloads its per-thread MCP stack while the thread stays resumable. When no turn has been in flight for 10 minutes (`HARNESS_BRIDGE_CODEX_IDLE_TIMEOUT_MS`), the bridge ends the app-server and its MCP servers; the next call starts a new one, and earlier `threadId`s still resume. The app-server also ends when the calling harness goes away, after any running turn finishes. It requires codex >= 0.147.0; a missing or too-old codex produces an actionable error naming the fix.
 
 To opt back into the legacy `codex exec` backend (one subprocess per call):
 

@@ -79,13 +79,11 @@ function reportCodexEvent(line: string, progress: ProgressReporter): void {
 }
 
 /**
- * Lazily-created app-server connection, shared across calls.
- *
- * Not created at module load: even though the app-server is the default backend,
- * a bridge start where no codex tool is ever called should not pay for a spawned
- * process. The connection is created on first use instead.
+ * App-server connection, shared across calls. Creating the client spawns nothing:
+ * the process starts on the first call, so a session that never uses a codex tool
+ * never pays for one.
  */
-let appServer: AppServerClient | null = null;
+const appServer = new AppServerClient();
 
 /**
  * App-server path. Same inputs, same `CodexResult` out, so it is a drop-in swap
@@ -102,8 +100,6 @@ async function runViaAppServer(
     progress?: ProgressReporter;
   },
 ): Promise<CodexResult> {
-  appServer ??= new AppServerClient();
-
   try {
     return await appServer.runTurn({
       prompt,
@@ -457,6 +453,10 @@ server.registerTool(
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // Our stdin closes when the calling harness goes away. The SDK transport does not
+  // act on that, and a live app-server child would keep this process running with
+  // its helpers for good. Once the child is gone, Node exits by itself.
+  process.stdin.once("close", () => appServer.closeWhenIdle());
   logger.info("harness-bridge codex adapter started on stdio");
 }
 
