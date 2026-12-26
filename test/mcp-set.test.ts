@@ -33,6 +33,15 @@ TOKEN = "secret"
 [mcp_servers.cua-driver] # comment
 [profiles.p.mcp_servers.nested]
 # [mcp_servers.commented]
+basic = """
+[mcp_servers.in_basic_string]
+"""
+literal = '''one line'''
+other = '''
+""" [not a delimiter here]
+[mcp_servers.in_literal_string]
+'''
+[mcp_servers.last]
 [plugins."a@b"]
 `);
     expect(await configuredServerNames({ CODEX_HOME: home })).toEqual([
@@ -40,6 +49,7 @@ TOKEN = "secret"
       "dotted.name",
       "single",
       "cua-driver",
+      "last",
     ]);
   });
 

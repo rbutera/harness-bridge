@@ -34,8 +34,16 @@ export async function configuredServerNames(
 ): Promise<string[]> {
   const path = join(env["CODEX_HOME"] || join(homedir(), ".codex"), "config.toml");
   const names = new Set<string>();
+  let openString: string | undefined;
   try {
     for await (const line of createInterface({ input: createReadStream(path) })) {
+      // Text inside a multi-line string can look like a header.
+      const wasOpen = openString !== undefined;
+      for (const [delimiter] of line.matchAll(/"""|'''/g)) {
+        if (openString === undefined) openString = delimiter;
+        else if (openString === delimiter) openString = undefined;
+      }
+      if (wasOpen) continue;
       const match = SERVER_HEADER.exec(line);
       const name = match?.[1] ?? match?.[2] ?? match?.[3];
       if (name) names.add(name);

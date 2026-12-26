@@ -374,6 +374,28 @@ describe("a dying app-server never disturbs its replacement", () => {
     expect(methods(next)).toEqual(["initialize", "thread/resume", "turn/start"]);
   });
 
+  it("does not use a replacement before its handshake when config was still pending", async () => {
+    const first = createFakeServer();
+    const next = createFakeServer();
+    next.hold = "initialize";
+    spawnReturns(first, next);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    await client.start();
+    let ready = (_config: undefined) => {};
+    const config = new Promise<undefined>((done) => (ready = done));
+    const early = client.runTurn({ prompt: "one", config });
+    await flush();
+    first.exit();
+    const other = client.runTurn({ prompt: "two" });
+    ready(undefined);
+    await flush();
+    expect(methods(next)).toEqual(["initialize"]);
+    next.release();
+    await flush();
+    expect((await early).threadId).toBe("T1");
+    expect((await other).threadId).toBe("T1");
+  });
+
   it("leaves the replacement alone when a later request on the old one times out", async () => {
     const wedged = createFakeServer({ stubborn: true });
     const next = createFakeServer();

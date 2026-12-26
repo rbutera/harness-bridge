@@ -277,6 +277,7 @@ describe("AppServerClient config override", () => {
   it("reports the real error when the fallback fails as well", async () => {
     const fake = createFakeChild("complete");
     fake.onRequest = (message, emit) => {
+      if (rejectOverride(message, emit)) return true;
       if (message.method !== "thread/resume") return false;
       emit({ id: message.id, error: { code: -32600, message: "no such thread" } });
       return true;
@@ -284,6 +285,7 @@ describe("AppServerClient config override", () => {
     spawnMock.mockReturnValue(fake.child);
     const turn = new AppServerClient().runTurn({ prompt: "hi", resumeThreadId: "X", config });
     await expect(turn).rejects.toThrow(/no such thread/);
+    expect(fake.sentMethods.filter((method) => method === "thread/resume")).toHaveLength(2);
   });
 
   it.each([

@@ -522,7 +522,8 @@ export class AppServerClient {
     } catch (error) {
       const overridden = Object.keys(override ?? {}).length > 0;
       if (!overridden || !(error instanceof RequestError)) throw error;
-      // The reason is left out: Codex may quote the config file in it.
+      // Any refusal counts, as Codex's wording for a bad override is not fixed; one
+      // with another cause fails again below. The reason is left out: Codex may quote the config file in it.
       logger.warn("Codex did not open the thread with the small MCP set; using the full set");
       return open({});
     }
@@ -549,8 +550,9 @@ export class AppServerClient {
   }
 
   async #runTurn(options: TurnOptions): Promise<CodexResult> {
-    await this.start();
+    // Before `start`, so nothing comes between a finished handshake and its use.
     const override = await options.config;
+    await this.start();
     const endWatch = this.#watchServers();
     let threadId = "";
     let applied: ThreadConfig | undefined;
