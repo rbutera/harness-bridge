@@ -94,7 +94,7 @@ function createFakeChild(turn: TurnBehavior = "complete"): FakeChild {
     }
   };
 
-  const stdin = {
+  const stdin = Object.assign(new EventEmitter(), {
     write: (data: string) => {
       for (const message of decoder.push(data)) {
         if (message.method) {
@@ -105,7 +105,7 @@ function createFakeChild(turn: TurnBehavior = "complete"): FakeChild {
       }
       return true;
     },
-  };
+  });
 
   child.stdout = stdout;
   child.stderr = stderr;

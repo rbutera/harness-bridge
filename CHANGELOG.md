@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The bridge ends the Codex app-server, and with it any MCP servers still loaded, once no turn has been in flight for 10 minutes. The next call starts a new one and earlier `threadId`s still resume. Set `HARNESS_BRIDGE_CODEX_IDLE_TIMEOUT_MS` to change the time, or to `0` to turn this off.
+
+### Fixed
+
+- When the calling harness went away without signalling the bridge, the bridge and its app-server kept running for good. Now the app-server ends once any running turn has finished, and the bridge exits.
+- An app-server that exits late no longer fails requests, or leaves half a line of output, on the one that replaced it.
+
 ## 1.0.1 - 2026-11-25
 
 ### Fixed
