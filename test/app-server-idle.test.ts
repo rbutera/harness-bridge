@@ -299,6 +299,21 @@ describe("app-servers that fail are not left behind", () => {
     expect(second.stdinEnded).toBe(true);
   });
 
+  it("gives each turn lost in one crash its own thread id", async () => {
+    const server = createFakeServer();
+    server.silentTurns = true;
+    spawnReturns(server);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    const lost = ["A", "B"].map((id) =>
+      client.runTurn({ prompt: "hi", resumeThreadId: id }).catch((error: unknown) => error),
+    );
+    await flush();
+    server.exit();
+    await flush();
+    const ids = (await Promise.all(lost)).map((error) => (error as { threadId?: string }).threadId);
+    expect(ids).toEqual(["A", "B"]);
+  });
+
   it("kills a wedged server that ignores SIGTERM", async () => {
     const server = createFakeServer({ stubborn: true });
     server.hold = "mock/hang";
@@ -322,6 +337,28 @@ describe("app-servers that fail are not left behind", () => {
 });
 
 describe("a dying app-server never disturbs its replacement", () => {
+  it("does not release a thread on the replacement when the old server's turn dies", async () => {
+    const wedged = createFakeServer({ stubborn: true });
+    const next = createFakeServer();
+    wedged.silentTurns = true;
+    wedged.hold = "mock/hang";
+    spawnReturns(wedged, next);
+    const client = new AppServerClient({ idleTimeoutMs: 0 });
+    const lost = client.runTurn({ prompt: "one", resumeThreadId: "T" }).catch(() => "lost");
+    await flush();
+    const hung = client.request("mock/hang", {}, 30).catch(() => "hung");
+    await vi.advanceTimersByTimeAsync(30);
+    await hung;
+
+    next.silentTurns = true;
+    void client.runTurn({ prompt: "two", resumeThreadId: "T" }).catch(() => {});
+    await flush();
+    wedged.exit();
+    await flush();
+    expect(await lost).toBe("lost");
+    expect(methods(next)).toEqual(["initialize", "thread/resume", "turn/start"]);
+  });
+
   it("leaves the replacement alone when a later request on the old one times out", async () => {
     const wedged = createFakeServer({ stubborn: true });
     const next = createFakeServer();

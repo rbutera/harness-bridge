@@ -260,16 +260,17 @@ export class AppServerClient {
     // handler the pending `initialize` would hang until its timeout; instead we
     // fail every waiter now with an actionable "is codex installed?" message.
     child.on("error", (cause: Error) => {
-      this.#failPending(child, new SpawnError(cause));
+      this.#failPending(child, () => new SpawnError(cause));
     });
     child.on("exit", (code: number | null) => {
       // A child that exits before the handshake completes almost always means a
       // codex too old to expose `app-server`; one that exits after means a crash.
       // Either way every in-flight call is failed rather than left hanging.
-      const error = initialized
-        ? new ServerCrashedError(code)
-        : new HandshakeError(`process exited with code ${code} during initialize`);
-      this.#failPending(child, error);
+      this.#failPending(child, () =>
+        initialized
+          ? new ServerCrashedError(code)
+          : new HandshakeError(`process exited with code ${code} during initialize`),
+      );
     });
 
     const params: InitializeParams = {
@@ -306,17 +307,18 @@ export class AppServerClient {
   /**
    * Fail every request and running turn on `child` and, if it is still the current server,
    * reset the client so the next call spawns a fresh one. Called from the `error`
-   * and `exit` handlers and safe to run more than once.
+   * and `exit` handlers and safe to run more than once. Each caller gets its own
+   * error, because `runTurn` attaches that caller's thread id to it.
    */
-  #failPending(child: ChildProcessWithoutNullStreams, error: Error): void {
+  #failPending(child: ChildProcessWithoutNullStreams, makeError: () => Error): void {
     for (const [id, pending] of this.#pending) {
       if (pending.child !== child) continue;
       if (pending.timer) clearTimeout(pending.timer);
       this.#pending.delete(id);
-      pending.reject(error);
+      pending.reject(makeError());
     }
     for (const waiter of this.#turnWaiters) {
-      if (waiter.child === child) waiter.reject(error);
+      if (waiter.child === child) waiter.reject(makeError());
     }
     if (this.#child === child) this.#detach();
   }
@@ -599,8 +601,9 @@ export class AppServerClient {
       // Detach the thread's MCP stack (and its sub-agents'), then hand the id back
       // with the error so the caller can still surface a resumable threadId (the
       // SQLite record survives an unsubscribe). See `unsubscribeThread` for why
-      // this is not a delete.
-      await this.releaseThread(threadId);
+      // this is not a delete. If the turn's own server is gone there is nothing to
+      // release, and its replacement may already be running this same thread.
+      if (this.#child === child) await this.releaseThread(threadId);
       if (error instanceof Error) (error as Error & { threadId?: string }).threadId = threadId;
       throw error;
     } finally {
